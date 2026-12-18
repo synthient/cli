@@ -3,14 +3,15 @@ package output
 import (
 	"image/color"
 	"os"
+	"strconv"
+	"strings"
+	"sync"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/term"
 	"github.com/synthient/cli/internal/options"
 )
-
-var StdoutStyles = NewStyles(os.Stdout)
 
 type Styles struct {
 	Bold      lipgloss.Style
@@ -70,15 +71,63 @@ func detectProfile(out *os.File) colorprofile.Profile {
 	return colorprofile.Detect(out, os.Environ())
 }
 
+// Terminal background detection hooks. They are package variables so tests can
+// replace them; production code never reassigns them.
+var (
+	isTerminal = func(f *os.File) bool { return term.IsTerminal(f.Fd()) }
+	// probeBackground queries the terminal (OSC 11) for its background color.
+	// It puts stdin into raw mode and can block for up to a few seconds on
+	// terminals that do not answer, so it must run at most once per process.
+	probeBackground = func(out *os.File) bool { return lipgloss.HasDarkBackground(os.Stdin, out) }
+
+	backgroundOnce   sync.Once
+	backgroundIsDark bool
+)
+
+// hasDarkBackground reports whether the terminal behind out has a dark
+// background. Non-terminals default to dark. For terminals, the answer comes
+// from COLORFGBG when set, otherwise from a single terminal probe whose result
+// is cached for the rest of the process.
 func hasDarkBackground(out *os.File) bool {
-	if !term.IsTerminal(os.Stdin.Fd()) || !term.IsTerminal(out.Fd()) {
+	if !isTerminal(os.Stdin) || !isTerminal(out) {
 		return true
 	}
-	return lipgloss.HasDarkBackground(os.Stdin, out)
+	backgroundOnce.Do(func() {
+		if isDark, ok := parseColorFGBG(os.Getenv("COLORFGBG")); ok {
+			backgroundIsDark = isDark
+			return
+		}
+		backgroundIsDark = probeBackground(out)
+	})
+	return backgroundIsDark
+}
+
+// parseColorFGBG reads the background color from a COLORFGBG value such as
+// "15;0" or "15;default;0". The last field is the background as an ANSI color
+// index: 0-6 and 8 are dark, 7 and 9-15 are light. ok is false when the value
+// is empty or the background is not a valid index.
+func parseColorFGBG(v string) (isDark, ok bool) {
+	if v == "" {
+		return false, false
+	}
+	fields := strings.Split(v, ";")
+	bg, err := strconv.Atoi(strings.TrimSpace(fields[len(fields)-1]))
+	if err != nil || bg < 0 || bg > 15 {
+		return false, false
+	}
+	return bg <= 6 || bg == 8, true
 }
 
 func NewStyles(out *os.File) Styles {
-	p := newPalette(hasDarkBackground(out), detectProfile(out))
+	profile := detectProfile(out)
+	// NoTTY (--no-color, non-terminal output) and ASCII (NO_COLOR on a
+	// terminal) render no colors, so background polarity cannot matter: skip
+	// probing the terminal entirely.
+	isDark := true
+	if profile > colorprofile.ASCII {
+		isDark = hasDarkBackground(out)
+	}
+	p := newPalette(isDark, profile)
 	return Styles{
 		Bold:           lipgloss.NewStyle().Bold(true).Foreground(p.foreground),
 		Muted:          lipgloss.NewStyle().Foreground(p.muted),
