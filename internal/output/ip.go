@@ -3,7 +3,6 @@ package output
 import (
 	"encoding/csv"
 	"encoding/json"
-	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -14,89 +13,92 @@ import (
 )
 
 func IP(ip synthient.IPInfo, out *os.File, styles Styles, spacing bool) {
-	network, location, intelligence := orZero(ip.Network), orZero(ip.Location), orZero(ip.Intelligence)
-	Header(out, styles, "IP", ip.IP.String())
-	Divider(out, styles)
+	render(out, styles, func(r *renderer) { renderIP(r, ip, spacing) })
+}
 
-	blocks := []Block{
-		{
-			Name: "Network",
-			Values: []BlockValue{
-				{Key: "ASN", Value: network.ASN},
-				{Key: "ISP", Value: network.ISP},
-				{Key: "Type", Value: string(network.Type)},
-				{Key: "Org", Value: network.Org},
-				{Key: "Domain", Value: network.Domain},
-				{Key: "Abuse Email", Value: network.AbuseEmail},
-				{Key: "Abuse Phone", Value: network.AbusePhone},
-			},
-		},
-		{
-			Name: "Location",
-			Values: []BlockValue{
-				{Key: "City", Value: location.City},
-				{Key: "State", Value: location.State},
-				{Key: "Country", Value: location.Country},
-				{Key: "Timezone", Value: location.Timezone},
-				{Key: "Longitude", Value: location.Longitude},
-				{Key: "Latitude", Value: location.Latitude},
-				{Key: "Geo Hash", Value: location.GeoHash},
-			},
-		},
-		{
-			Name: "Intelligence",
-			Values: []BlockValue{
-				{Key: "Risk Score", Value: intelligence.RiskScore},
-				{Key: "Behavior", Value: intelligence.Behavior},
-				{Key: "Categories", Value: intelligence.Categories},
-			},
-		},
+func renderIP(r *renderer, ip synthient.IPInfo, spacing bool) {
+	network, location, intelligence := orZero(ip.Network), orZero(ip.Location), orZero(ip.Intelligence)
+	r.header("IP", ip.IP.String())
+	r.divider()
+
+	blocks := 3
+	if len(intelligence.Devices) != 0 {
+		blocks++
+	}
+	if len(intelligence.Providers) != 0 {
+		blocks++
+	}
+	rendered := 0
+	block := func(name string, rows []row) {
+		rendered++
+		r.block(name, rows, 0, rendered == blocks)
+		if spacing && rendered != blocks {
+			r.divider()
+		}
 	}
 
+	rows := append(r.rows[:0],
+		intRow("ASN", network.ASN),
+		stringRow("ISP", network.ISP),
+		stringRow("Type", string(network.Type)),
+		stringRow("Org", network.Org),
+		stringRow("Domain", network.Domain),
+		stringRow("Abuse Email", network.AbuseEmail),
+		stringRow("Abuse Phone", network.AbusePhone),
+	)
+	block("Network", rows)
+
+	rows = append(rows[:0],
+		stringRow("City", location.City),
+		stringRow("State", location.State),
+		stringRow("Country", location.Country),
+		stringRow("Timezone", location.Timezone),
+		floatRow("Longitude", location.Longitude),
+		floatRow("Latitude", location.Latitude),
+		stringRow("Geo Hash", location.GeoHash),
+	)
+	block("Location", rows)
+
+	rows = append(rows[:0],
+		intRow("Risk Score", int64(intelligence.RiskScore)),
+		listRow("Behavior", intelligence.Behavior),
+		listRow("Categories", intelligence.Categories),
+	)
+	block("Intelligence", rows)
+
 	if len(intelligence.Devices) != 0 {
-		devices := Block{Name: "Devices"}
+		rows = rows[:0]
 		for _, device := range intelligence.Devices {
 			label := string(device.OS)
 			if device.Version != "" {
-				label = fmt.Sprintf("%s %s", label, device.Version)
+				label = label + " " + device.Version
 			}
-			devices.Values = append(devices.Values, BlockValue{Key: label, Value: "Observed"})
+			rows = append(rows, stringRow(label, "Observed"))
 		}
-		blocks = append(blocks, devices)
+		block("Devices", rows)
 	}
 
 	if len(intelligence.Providers) != 0 {
-		providers := Block{Name: "Proxy Providers"}
+		rows = rows[:0]
 		for _, provider := range intelligence.Providers {
 			value := provider.Type
 			if provider.LastSeen > 0 {
-				value = fmt.Sprintf("%s, last seen %s", value, provider.LastSeen.Time().Format(time.RFC3339))
+				value = value + ", last seen " + provider.LastSeen.Time().Format(time.RFC3339)
 			}
-			providers.Values = append(providers.Values, BlockValue{Key: provider.Name, Value: value})
+			rows = append(rows, stringRow(provider.Name, value))
 		}
-		blocks = append(blocks, providers)
+		block("Proxy Providers", rows)
 	}
 
-	for i, block := range blocks {
-		block.Output(out, styles, 0, i+1 == len(blocks))
-		if spacing && i+1 != len(blocks) {
-			Divider(out, styles)
-		}
-	}
+	r.rows = rows[:0]
 }
 
 func IpCSV(ip synthient.IPInfo, writer *csv.Writer) {
 	network, location, intelligence := orZero(ip.Network), orZero(ip.Location), orZero(ip.Intelligence)
-	providersData, err := json.Marshal(intelligence.Providers)
-	if err != nil {
-		timber.Fatal(err, "failed to marshal JSON data for providers data")
-	}
-	devicesData, err := json.Marshal(intelligence.Devices)
-	if err != nil {
-		timber.Fatal(err, "failed to marshal JSON data for devices data")
-	}
+	providersData := marshalList(intelligence.Providers, "providers")
+	devicesData := marshalList(intelligence.Devices, "devices")
 
-	err = writer.Write([]string{
+	row := [...]string{
 		ip.IP.String(),
 
 		strconv.FormatInt(network.ASN, 10),
@@ -118,13 +120,31 @@ func IpCSV(ip synthient.IPInfo, writer *csv.Writer) {
 		strings.Join(intelligence.Behavior, "|"),
 		strings.Join(intelligence.Categories, "|"),
 		strconv.Itoa(intelligence.RiskScore),
-		string(devicesData),
-		string(providersData),
-	})
+		devicesData,
+		providersData,
+	}
+	err := writer.Write(row[:])
 	if err != nil {
 		timber.Fatal(err, "failed to write csv row for ip")
 	}
+	// Callers rely on each row reaching the output without flushing.
 	writer.Flush()
+}
+
+// marshalList returns the JSON encoding of list, skipping the encoder for nil
+// and empty lists.
+func marshalList[T any](list []T, name string) string {
+	if list == nil {
+		return "null"
+	}
+	if len(list) == 0 {
+		return "[]"
+	}
+	data, err := json.Marshal(list)
+	if err != nil {
+		timber.Fatalf(err, "failed to marshal JSON data for %s data", name)
+	}
+	return string(data)
 }
 
 func orZero[T any](value *T) T {

@@ -1,16 +1,20 @@
 package output
 
 import (
-	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/synthient/synthient-go"
 )
 
 func Domain(domain synthient.DomainInfo, out *os.File, styles Styles) {
-	Header(out, styles, "Domain", domain.Domain)
-	Divider(out, styles)
+	render(out, styles, func(r *renderer) { renderDomain(r, domain) })
+}
+
+func renderDomain(r *renderer, domain synthient.DomainInfo) {
+	r.header("Domain", domain.Domain)
+	r.divider()
 
 	blocks := []Block{
 		{
@@ -56,7 +60,7 @@ func Domain(domain synthient.DomainInfo, out *os.File, styles Styles) {
 	if len(domain.TopPorts) != 0 {
 		block := Block{Name: "Top Ports"}
 		for _, item := range domain.TopPorts {
-			block.Values = append(block.Values, BlockValue{Key: fmt.Sprint(item.Port), Value: item.Count})
+			block.Values = append(block.Values, BlockValue{Key: strconv.Itoa(item.Port), Value: item.Count})
 		}
 		blocks = append(blocks, block)
 	}
@@ -64,7 +68,7 @@ func Domain(domain synthient.DomainInfo, out *os.File, styles Styles) {
 	if len(domain.GeoDistribution) != 0 {
 		block := Block{Name: "Geo Distribution"}
 		for _, item := range domain.GeoDistribution {
-			block.Values = append(block.Values, BlockValue{Key: item.CountryCode, Value: fmt.Sprintf("%d events, %d unique IPs", item.Events, item.UniqueIPs)})
+			block.Values = append(block.Values, BlockValue{Key: item.CountryCode, Value: strconv.FormatInt(item.Events, 10) + " events, " + strconv.FormatInt(item.UniqueIPs, 10) + " unique IPs"})
 		}
 		blocks = append(blocks, block)
 	}
@@ -73,15 +77,15 @@ func Domain(domain synthient.DomainInfo, out *os.File, styles Styles) {
 		block := Block{Name: "Recent Events"}
 		for _, item := range domain.RecentEvents {
 			label := item.Timestamp.Time().Format(time.RFC3339)
-			block.Values = append(block.Values, BlockValue{Key: label, Value: fmt.Sprintf("%s %s:%d %s", item.SourceIP, item.TargetSubdomain, item.Port, item.CountryCode)})
+			block.Values = append(block.Values, BlockValue{Key: label, Value: item.SourceIP + " " + item.TargetSubdomain + ":" + strconv.Itoa(item.Port) + " " + item.CountryCode})
 		}
 		blocks = append(blocks, block)
 	}
 
 	for i, block := range blocks {
-		block.Output(out, styles, 0, i+1 == len(blocks))
+		block.render(r, 0, i+1 == len(blocks))
 		if i+1 != len(blocks) {
-			Divider(out, styles)
+			r.divider()
 		}
 	}
 }
