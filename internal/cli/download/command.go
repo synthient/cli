@@ -1,6 +1,7 @@
 package download
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"slices"
@@ -73,13 +74,6 @@ Snapshots: latest, YYYY-MM-DD, or YYYY-MM-DD/HH`, streamList()),
 			timber.FatalMsgf("unknown stream %q; valid streams: %s", streamName, streamList())
 		}
 
-		if !flags.noPreflight {
-			err = access.Require(client, access.Required(stream, "feed"))
-			if err != nil {
-				app.Fatal(err, "failed feed access preflight")
-			}
-		}
-
 		_, err = feeddownload.Run(feeddownload.Options{
 			Client:   client,
 			Stream:   stream,
@@ -91,6 +85,11 @@ Snapshots: latest, YYYY-MM-DD, or YYYY-MM-DD/HH`, streamList()),
 			Out:      os.Stdout,
 		})
 		if err != nil {
+			if !flags.noPreflight {
+				// Look up the account's scopes only after a 403, so a
+				// successful download makes no extra request.
+				err = access.DiagnoseError(context.Background(), client, err, access.Required(stream, "feed"))
+			}
 			app.Fatal(err, fmt.Sprintf("failed to download %s from stream %s", filename, stream.Name))
 		}
 	},

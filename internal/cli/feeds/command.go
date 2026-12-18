@@ -75,7 +75,7 @@ var StreamsCommand = &cobra.Command{
 					app.Fatal(err, "failed to write csv row")
 				}
 			}
-			writer.Flush()
+			flushCSV(writer)
 		}
 	},
 }
@@ -92,13 +92,12 @@ var SnapshotsCommand = &cobra.Command{
 			timber.FatalMsgf("unknown stream %q; valid streams: %s", args[0], feed.Names())
 		}
 		client := newClient()
-		requireFeedScope(client, stream)
 		page, err := stream.Feed(client).ListExports(context.Background(), synthient.ListExportsParams{
 			Limit:  flags.limit,
 			Cursor: flags.cursor,
 		})
 		if err != nil {
-			app.Fatal(err, "failed to list feed snapshots")
+			app.Fatal(diagnose(client, stream, err), "failed to list feed snapshots")
 		}
 
 		out, closeOut := output.Open(flags.output)
@@ -135,7 +134,7 @@ var SnapshotsCommand = &cobra.Command{
 					app.Fatal(err, "failed to write csv row")
 				}
 			}
-			writer.Flush()
+			flushCSV(writer)
 		}
 	},
 }
@@ -151,10 +150,9 @@ var MetaCommand = &cobra.Command{
 			timber.FatalMsgf("unknown stream %q; valid streams: %s", args[0], feed.Names())
 		}
 		client := newClient()
-		requireFeedScope(client, stream)
 		meta, err := stream.Feed(client).ExportMeta(context.Background(), args[1])
 		if err != nil {
-			app.Fatal(err, "failed to get feed snapshot metadata")
+			app.Fatal(diagnose(client, stream, err), "failed to get feed snapshot metadata")
 		}
 
 		out, closeOut := output.Open(flags.output)
@@ -193,7 +191,7 @@ var MetaCommand = &cobra.Command{
 					app.Fatal(err, "failed to write csv row")
 				}
 			}
-			writer.Flush()
+			flushCSV(writer)
 		}
 	},
 }
@@ -209,10 +207,9 @@ var SchemaCommand = &cobra.Command{
 			timber.FatalMsgf("unknown stream %q; valid streams: %s", args[0], feed.Names())
 		}
 		client := newClient()
-		requireFeedScope(client, stream)
 		meta, err := stream.Feed(client).ExportMeta(context.Background(), args[1])
 		if err != nil {
-			app.Fatal(err, "failed to get feed snapshot schema")
+			app.Fatal(diagnose(client, stream, err), "failed to get feed snapshot schema")
 		}
 
 		out, closeOut := output.Open(flags.output)
@@ -234,7 +231,7 @@ var SchemaCommand = &cobra.Command{
 					app.Fatal(err, "failed to write csv row")
 				}
 			}
-			writer.Flush()
+			flushCSV(writer)
 		}
 	},
 }
@@ -250,18 +247,18 @@ var ChecksumCommand = &cobra.Command{
 			timber.FatalMsgf("unknown stream %q; valid streams: %s", args[0], feed.Names())
 		}
 		client := newClient()
-		requireFeedScope(client, stream)
 		meta, err := stream.Feed(client).ExportMeta(context.Background(), args[1])
 		if err != nil {
-			app.Fatal(err, "failed to get feed snapshot checksum")
+			app.Fatal(diagnose(client, stream, err), "failed to get feed snapshot checksum")
 		}
 
 		out, closeOut := output.Open(flags.output)
 		defer closeOut()
 		switch flags.format {
 		case "text":
-			output.Header(out, output.NewStyles(out), "Checksum", meta.ID)
-			output.Outro(out, output.NewStyles(out), meta.Checksum)
+			styles := output.NewStyles(out)
+			output.Header(out, styles, "Checksum", meta.ID)
+			output.Outro(out, styles, meta.Checksum)
 		case "json":
 			output.JSON(out, struct {
 				Stream   string `json:"stream"`
@@ -278,7 +275,7 @@ var ChecksumCommand = &cobra.Command{
 			if err != nil {
 				app.Fatal(err, "failed to write csv row")
 			}
-			writer.Flush()
+			flushCSV(writer)
 		}
 	},
 }
@@ -293,7 +290,6 @@ var DownloadCommand = &cobra.Command{
 			timber.FatalMsgf("unknown stream %q; valid streams: %s", args[0], feed.Names())
 		}
 		client := newClient()
-		requireFeedScope(client, stream)
 
 		_, err := feeddownload.Run(feeddownload.Options{
 			Client:   client,
@@ -306,7 +302,7 @@ var DownloadCommand = &cobra.Command{
 			Out:      os.Stdout,
 		})
 		if err != nil {
-			app.Fatal(err, "failed to download feed snapshot")
+			app.Fatal(diagnose(client, stream, err), "failed to download feed snapshot")
 		}
 	},
 }
@@ -333,13 +329,22 @@ func newClient() *synthient.Client {
 	return client
 }
 
-func requireFeedScope(client *synthient.Client, stream feed.Stream) {
+// diagnose explains a failed feed request. After a 403 it looks up the
+// account's scopes and reports a missing feed scope; successful requests make
+// no extra request. --no-preflight skips the lookup.
+func diagnose(client *synthient.Client, stream feed.Stream, err error) error {
 	if flags.noPreflight {
-		return
+		return err
 	}
-	err := access.Require(client, access.Required(stream, "feed"))
+	return access.DiagnoseError(context.Background(), client, err, access.Required(stream, "feed"))
+}
+
+// flushCSV flushes a CSV writer and exits if any write failed.
+func flushCSV(writer *csv.Writer) {
+	writer.Flush()
+	err := writer.Error()
 	if err != nil {
-		app.Fatal(err, "failed feed access preflight")
+		app.Fatal(err, "failed to write csv")
 	}
 }
 

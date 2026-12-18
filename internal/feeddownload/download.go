@@ -1,14 +1,19 @@
 package feeddownload
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"math"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/x/term"
@@ -18,6 +23,9 @@ import (
 	"github.com/synthient/cli/internal/utils"
 	"github.com/synthient/synthient-go"
 )
+
+// bufferSize is the size of both the copy buffer and the buffered file writer.
+const bufferSize = 1 << 20
 
 type Options struct {
 	Client   *synthient.Client
@@ -38,85 +46,155 @@ type Result struct {
 }
 
 type downloadResult struct {
-	Size int64
-	Err  error
+	Result Result
+	Err    error
+}
+
+// metaFetch is the snapshot metadata request, which runs alongside the
+// download. done is closed once meta and err are set; size is readable at any
+// time and stays zero until the metadata arrives.
+type metaFetch struct {
+	done chan struct{}
+	meta synthient.ExportMeta
+	err  error
+	size atomic.Int64
+}
+
+// ready reports whether the metadata request has finished.
+func (m *metaFetch) ready() bool {
+	if m == nil {
+		return false
+	}
+	select {
+	case <-m.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// total returns the snapshot size, or zero while it is unknown.
+func (m *metaFetch) total() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.size.Load()
 }
 
 func Run(opts Options) (Result, error) {
 	if opts.Out == nil {
 		opts.Out = os.Stdout
 	}
-
-	interactive := term.IsTerminal(opts.Out.Fd())
-	meta, hasMeta, err := getMeta(opts, interactive && !opts.Quiet)
+	err := validateTarget(opts)
 	if err != nil {
 		return Result{}, err
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	interactive := !opts.Quiet && term.IsTerminal(opts.Out.Fd())
+	var meta *metaFetch
+	if opts.Verify || interactive {
+		meta = fetchMeta(ctx, cancel, opts)
+	}
+
 	start := time.Now()
+	var progress atomic.Int64
 	done := make(chan downloadResult, 1)
 	go func() {
-		size, err := downloadSnapshot(opts)
-		done <- downloadResult{Size: size, Err: err}
+		result, err := downloadSnapshot(ctx, opts, &progress, meta)
+		result.Duration = time.Since(start)
+		done <- downloadResult{Result: result, Err: err}
 	}()
 
 	if opts.Quiet {
 		result := <-done
-		return finish(opts, meta, result, start)
+		return result.Result, result.Err
 	}
 
 	if !interactive {
 		result := <-done
-		finished, err := finish(opts, meta, result, start)
-		if err != nil {
-			return Result{}, err
+		if result.Err != nil {
+			return Result{}, result.Err
 		}
-		writeResult(opts.Out, output.NewStyles(opts.Out), opts, finished)
-		return finished, nil
+		writeResult(opts.Out, output.NewStyles(opts.Out), opts, result.Result)
+		return result.Result, nil
 	}
 
-	renderer := progressRenderer{
-		out:       opts.Out,
-		styles:    output.NewStyles(opts.Out),
-		stream:    opts.Stream,
-		snapshot:  opts.Snapshot,
-		filename:  opts.Filename,
-		totalSize: meta.Size,
-		hasMeta:   hasMeta,
-		start:     start,
-	}
-	return renderer.run(opts, meta, done)
+	renderer := newProgressRenderer(opts, output.NewStyles(opts.Out), meta, &progress, start)
+	return renderer.run(opts, done)
 }
 
-func getMeta(opts Options, progress bool) (synthient.ExportMeta, bool, error) {
-	if !opts.Verify && !progress {
-		return synthient.ExportMeta{}, false, nil
-	}
-	meta, err := opts.Stream.Feed(opts.Client).ExportMeta(context.Background(), opts.Snapshot)
-	if err != nil {
-		if opts.Verify {
-			return synthient.ExportMeta{}, false, fmt.Errorf("getting feed snapshot metadata: %w", err)
-		}
-		return synthient.ExportMeta{}, false, nil
-	}
-	return *meta, true, nil
-}
-
-func downloadSnapshot(opts Options) (int64, error) {
+// validateTarget checks the output file before any request is made.
+func validateTarget(opts Options) error {
 	if !strings.HasSuffix(opts.Filename, ".parquet") {
-		return 0, fmt.Errorf("file must have a .parquet extension")
+		return fmt.Errorf("file must have a .parquet extension")
 	}
-	_, statErr := os.Stat(opts.Filename)
-	if statErr == nil && !opts.Force {
-		return 0, fmt.Errorf("file exists already")
+	_, err := os.Stat(opts.Filename)
+	if err == nil && !opts.Force {
+		return fmt.Errorf("file exists already")
 	}
-	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
-		return 0, statErr
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// fetchMeta starts the metadata request in the background. When verification
+// is on, a failed request cancels the download, which cannot succeed without
+// the checksum.
+func fetchMeta(ctx context.Context, cancel context.CancelFunc, opts Options) *metaFetch {
+	m := &metaFetch{done: make(chan struct{})}
+	go func() {
+		meta, err := opts.Stream.Feed(opts.Client).ExportMeta(ctx, opts.Snapshot)
+		if err == nil {
+			m.meta = *meta
+			m.size.Store(meta.Size)
+		} else {
+			m.err = err
+		}
+		close(m.done)
+		if err != nil && opts.Verify {
+			cancel()
+		}
+	}()
+	return m
+}
+
+func metaError(err error) error {
+	return fmt.Errorf("getting feed snapshot metadata: %w", err)
+}
+
+// countingWriter publishes the number of bytes written so the progress
+// renderer can read it without touching the file system.
+type countingWriter struct {
+	w io.Writer
+	n *atomic.Int64
+}
+
+func (c countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+// downloadSnapshot streams the snapshot into a .part file, hashing it on the
+// way when verification is on, and moves it into place only once the
+// checksum matches.
+func downloadSnapshot(ctx context.Context, opts Options, progress *atomic.Int64, meta *metaFetch) (Result, error) {
+	// A failed metadata request cancels ctx when verifying; report that
+	// failure rather than the cancellation it caused.
+	fail := func(err error) (Result, error) {
+		if opts.Verify && ctx.Err() != nil && meta.ready() && meta.err != nil {
+			return Result{}, metaError(meta.err)
+		}
+		return Result{}, err
 	}
 
-	r, err := opts.Stream.Feed(opts.Client).Download(context.Background(), opts.Snapshot)
+	r, err := opts.Stream.Feed(opts.Client).Download(ctx, opts.Snapshot)
 	if err != nil {
-		return 0, err
+		return fail(err)
 	}
 	defer func() { _ = r.Close() }()
 
@@ -124,81 +202,137 @@ func downloadSnapshot(opts Options) (int64, error) {
 	_ = os.Remove(tmp)
 	file, err := os.Create(tmp)
 	if err != nil {
-		return 0, fmt.Errorf("creating file: %w", err)
+		return Result{}, fmt.Errorf("creating file: %w", err)
 	}
 
-	size, copyErr := io.Copy(file, r)
+	bw := bufio.NewWriterSize(file, bufferSize)
+	// countingWriter and io.MultiWriter do not implement io.ReaderFrom, so
+	// io.CopyBuffer uses our 1 MiB buffer instead of handing the copy to
+	// bufio.Writer.ReadFrom and os.File.ReadFrom's 32 KiB loop.
+	var dst io.Writer = countingWriter{w: bw, n: progress}
+	var sum hash.Hash
+	if opts.Verify {
+		sum = sha256.New()
+		dst = io.MultiWriter(dst, sum)
+	}
+
+	size, copyErr := io.CopyBuffer(dst, r, make([]byte, bufferSize))
+	flushErr := bw.Flush()
 	closeErr := file.Close()
-	if copyErr != nil {
+	switch {
+	case copyErr != nil:
 		_ = os.Remove(tmp)
-		return 0, fmt.Errorf("writing snapshot: %w", copyErr)
-	}
-	if closeErr != nil {
+		return fail(fmt.Errorf("writing snapshot: %w", copyErr))
+	case flushErr != nil:
 		_ = os.Remove(tmp)
-		return 0, fmt.Errorf("closing snapshot file: %w", closeErr)
+		return Result{}, fmt.Errorf("writing snapshot: %w", flushErr)
+	case closeErr != nil:
+		_ = os.Remove(tmp)
+		return Result{}, fmt.Errorf("closing snapshot file: %w", closeErr)
 	}
+
+	result := Result{Size: size}
+	if opts.Verify {
+		<-meta.done
+		if meta.err != nil {
+			_ = os.Remove(tmp)
+			return Result{}, metaError(meta.err)
+		}
+		checksum := hex.EncodeToString(sum.Sum(nil))
+		if checksum != meta.meta.Checksum {
+			_ = os.Remove(tmp)
+			return Result{}, fmt.Errorf("checksum verification failed: expected %s, got %s", meta.meta.Checksum, checksum)
+		}
+		result.Checksum = checksum
+	}
+	if meta.ready() && meta.err == nil {
+		result.Meta = meta.meta
+	}
+
 	if opts.Force {
 		_ = os.Remove(opts.Filename)
 	}
 	err = os.Rename(tmp, opts.Filename)
 	if err != nil {
 		_ = os.Remove(tmp)
-		return 0, fmt.Errorf("moving snapshot into place: %w", err)
-	}
-	return size, nil
-}
-
-func finish(opts Options, meta synthient.ExportMeta, download downloadResult, start time.Time) (Result, error) {
-	if download.Err != nil {
-		return Result{}, download.Err
-	}
-	result := Result{
-		Size:     download.Size,
-		Duration: time.Since(start),
-		Meta:     meta,
-	}
-	if opts.Verify {
-		checksum, err := verify(opts.Filename, meta)
-		if err != nil {
-			return Result{}, err
-		}
-		result.Checksum = checksum
+		return Result{}, fmt.Errorf("moving snapshot into place: %w", err)
 	}
 	return result, nil
 }
 
-func verify(filename string, meta synthient.ExportMeta) (string, error) {
-	checksum, err := feed.FileChecksum(filename)
-	if err != nil {
-		return "", fmt.Errorf("calculating downloaded file checksum: %w", err)
+func writeResult(out *os.File, styles output.Styles, opts Options, result Result) {
+	if opts.Verify {
+		output.Info(out, styles, fmt.Sprintf("Checksum: %s", result.Checksum))
 	}
-	if checksum != meta.Checksum {
-		return "", fmt.Errorf("checksum verification failed: expected %s, got %s", meta.Checksum, checksum)
-	}
-	return checksum, nil
+	output.Done(
+		out,
+		styles,
+		fmt.Sprintf("Downloaded %s (%s, %s)", opts.Filename, humanize.Bytes(uint64(result.Size)), utils.FormatDuration(result.Duration)),
+	)
 }
+
+// frameLines is the number of lines in a progress frame: the title and six
+// rows.
+const frameLines = 7
+
+// clearFrame moves the cursor from the end of a frame to its first line,
+// erasing each line on the way. It moves up one line fewer than the frame has,
+// so the line above the frame survives.
+var clearFrame = strings.Repeat("\r\033[2K\033[1A", frameLines-1) + "\r\033[2K"
+
+var spinner = []string{"◒", "◐", "◓", "◑"}
 
 type progressRenderer struct {
-	out       *os.File
-	styles    output.Styles
-	stream    feed.Stream
-	snapshot  string
-	filename  string
-	totalSize int64
-	hasMeta   bool
-	start     time.Time
-	started   bool
+	out      io.Writer
+	styles   output.Styles
+	meta     *metaFetch
+	progress *atomic.Int64
+	start    time.Time
+	started  bool
+
+	// Rendered once: the title for each spinner frame, the static rows, and
+	// the label prefixes of the rows that change.
+	titles   []string
+	static   string
+	progLbl  string
+	sizeLbl  string
+	rateLbl  string
+	elapsLbl string
+	buf      strings.Builder
 }
 
-func (r *progressRenderer) run(opts Options, meta synthient.ExportMeta, done <-chan downloadResult) (Result, error) {
+func newProgressRenderer(opts Options, styles output.Styles, meta *metaFetch, progress *atomic.Int64, start time.Time) *progressRenderer {
+	r := &progressRenderer{
+		out:      opts.Out,
+		styles:   styles,
+		meta:     meta,
+		progress: progress,
+		start:    start,
+	}
+	title := styles.Frame.Render("◆") + "  " + styles.Title.Render(fmt.Sprintf(`Downloading "%s"`, opts.Filename)) + " "
+	for _, frame := range spinner {
+		r.titles = append(r.titles, title+styles.Frame.Render(frame)+"\n")
+	}
+	r.static = r.label("│", "Stream") + styles.Warm.Render(opts.Stream.Name) + "\n" +
+		r.label("│", "Snapshot") + styles.Key.Render(opts.Snapshot) + "\n"
+	r.progLbl = r.label("│", "Progress")
+	r.sizeLbl = r.label("│", "Size")
+	r.rateLbl = r.label("│", "Rate")
+	r.elapsLbl = r.label("└", "Elapsed")
+	return r
+}
+
+func (r *progressRenderer) label(connector string, name string) string {
+	return r.styles.Frame.Render(connector) + "  " + output.PadRight(r.styles.Key.Render(name+":"), 9) + " "
+}
+
+func (r *progressRenderer) run(opts Options, done <-chan downloadResult) (Result, error) {
 	var (
-		downloadSize int64
-		prevSize     int64
-		prevTime     = time.Now()
-		smoothBps    float64
-		halfLife     = 6 * time.Second
-		frames       = []string{"◒", "◐", "◓", "◑"}
-		frameIndex   int
+		prevSize   int64
+		prevTime   = time.Now()
+		smoothBps  float64
+		halfLife   = 6 * time.Second
+		frameIndex int
 	)
 
 	ticker := time.NewTicker(50 * time.Millisecond)
@@ -207,14 +341,7 @@ func (r *progressRenderer) run(opts Options, meta synthient.ExportMeta, done <-c
 	for {
 		select {
 		case <-ticker.C:
-			info, err := os.Stat(opts.Filename + ".part")
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
-					continue
-				}
-				return Result{}, fmt.Errorf("checking download status: %w", err)
-			}
-			downloadSize = info.Size()
+			downloadSize := r.progress.Load()
 			now := time.Now()
 
 			dt := now.Sub(prevTime)
@@ -231,96 +358,66 @@ func (r *progressRenderer) run(opts Options, meta synthient.ExportMeta, done <-c
 			prevSize = downloadSize
 			prevTime = now
 
-			if frameIndex > len(frames)-1 {
-				frameIndex = 0
-			}
-			r.render(downloadSize, smoothBps, frames[frameIndex])
-			frameIndex++
+			r.render(downloadSize, smoothBps, frameIndex)
+			frameIndex = (frameIndex + 1) % len(spinner)
 
 		case result := <-done:
 			r.clear()
-			finished, err := finish(opts, meta, result, r.start)
-			if err != nil {
-				return Result{}, err
+			if result.Err != nil {
+				return Result{}, result.Err
 			}
-			writeResult(r.out, r.styles, opts, finished)
-			return finished, nil
+			writeResult(opts.Out, r.styles, opts, result.Result)
+			return result.Result, nil
 		}
 	}
 }
 
-func writeResult(out *os.File, styles output.Styles, opts Options, result Result) {
-	if opts.Verify {
-		output.Info(out, styles, fmt.Sprintf("Checksum: %s", result.Checksum))
-	}
-	output.Done(
-		out,
-		styles,
-		fmt.Sprintf("Downloaded %s (%s, %s)", opts.Filename, humanize.Bytes(uint64(result.Size)), utils.FormatDuration(result.Duration)),
-	)
-}
-
-func (r *progressRenderer) render(downloadSize int64, smoothBps float64, frame string) {
+// render draws one frame with a single write.
+func (r *progressRenderer) render(downloadSize int64, smoothBps float64, frame int) {
+	total := r.meta.total()
+	b := &r.buf
+	b.Reset()
 	if r.started {
-		r.clear()
+		b.WriteString(clearFrame)
 	} else {
-		fmt.Fprintln(r.out)
+		b.WriteByte('\n')
 		r.started = true
 	}
+	b.WriteString(r.titles[frame%len(r.titles)])
+	b.WriteString(r.static)
 
-	var out strings.Builder
-	fmt.Fprintf(
-		&out,
-		"%s  %s %s\n",
-		r.styles.Frame.Render("◆"),
-		r.styles.Title.Render(fmt.Sprintf(`Downloading "%s"`, r.filename)),
-		r.styles.Frame.Render(frame),
-	)
-	r.row(&out, "│", "Stream", r.styles.Warm.Render(r.stream.Name))
-	r.row(&out, "│", "Snapshot", r.styles.Key.Render(r.snapshot))
-	r.row(&out, "│", "Progress", fmt.Sprintf("%s %s", r.bar(downloadSize), r.styles.Num.Render(r.percent(downloadSize))))
-	r.row(&out, "│", "Size", r.styles.Secondary.Render(r.size(downloadSize)))
-	r.row(&out, "│", "Rate", r.styles.Num.Render(fmt.Sprintf("%s/s", humanize.Bytes(uint64(smoothBps)))))
-	r.rowFinal(&out, "Elapsed", r.styles.Value.Render(utils.FormatDuration(time.Since(r.start))))
-	fmt.Fprint(r.out, out.String())
-}
+	b.WriteString(r.progLbl)
+	b.WriteString(r.bar(downloadSize, total))
+	b.WriteByte(' ')
+	b.WriteString(r.styles.Num.Render(percentLabel(downloadSize, total)))
+	b.WriteByte('\n')
 
-func (r *progressRenderer) row(out *strings.Builder, connector string, label string, value string) {
-	fmt.Fprintf(
-		out,
-		"%s  %s %s\n",
-		r.styles.Frame.Render(connector),
-		output.PadRight(r.styles.Key.Render(label+":"), 9),
-		value,
-	)
-}
+	b.WriteString(r.sizeLbl)
+	b.WriteString(r.styles.Secondary.Render(sizeLabel(downloadSize, total)))
+	b.WriteByte('\n')
 
-func (r *progressRenderer) rowFinal(out *strings.Builder, label string, value string) {
-	fmt.Fprintf(
-		out,
-		"%s  %s %s",
-		r.styles.Frame.Render("└"),
-		output.PadRight(r.styles.Key.Render(label+":"), 9),
-		value,
-	)
+	b.WriteString(r.rateLbl)
+	b.WriteString(r.styles.Num.Render(humanize.Bytes(uint64(smoothBps)) + "/s"))
+	b.WriteByte('\n')
+
+	b.WriteString(r.elapsLbl)
+	b.WriteString(r.styles.Value.Render(utils.FormatDuration(time.Since(r.start))))
+	_, _ = io.WriteString(r.out, b.String())
 }
 
 func (r *progressRenderer) clear() {
 	if !r.started {
 		return
 	}
-	for range 7 {
-		fmt.Fprint(r.out, "\r\033[2K\033[1A")
-	}
-	fmt.Fprint(r.out, "\r\033[2K")
+	_, _ = io.WriteString(r.out, clearFrame)
 }
 
-func (r *progressRenderer) bar(downloadSize int64) string {
+func (r *progressRenderer) bar(downloadSize int64, total int64) string {
 	width := 28
-	if !r.hasMeta || r.totalSize <= 0 {
+	if total <= 0 {
 		return r.styles.Frame.Render(strings.Repeat("━", width))
 	}
-	progress := min(1, max(0, float64(downloadSize)/float64(r.totalSize)))
+	progress := min(1, max(0, float64(downloadSize)/float64(total)))
 	filled := int(math.Round(progress * float64(width)))
 	if downloadSize > 0 && filled == 0 {
 		filled = 1
@@ -331,17 +428,17 @@ func (r *progressRenderer) bar(downloadSize int64) string {
 	return r.styles.Success.Render(strings.Repeat("█", filled)) + r.styles.Muted.Render(strings.Repeat("░", width-filled))
 }
 
-func (r *progressRenderer) percent(downloadSize int64) string {
-	if !r.hasMeta || r.totalSize <= 0 {
+func percentLabel(downloadSize int64, total int64) string {
+	if total <= 0 {
 		return ""
 	}
-	progress := min(1, max(0, float64(downloadSize)/float64(r.totalSize)))
+	progress := min(1, max(0, float64(downloadSize)/float64(total)))
 	return fmt.Sprintf("%5.1f%%", progress*100)
 }
 
-func (r *progressRenderer) size(downloadSize int64) string {
-	if !r.hasMeta || r.totalSize <= 0 {
+func sizeLabel(downloadSize int64, total int64) string {
+	if total <= 0 {
 		return humanize.Bytes(uint64(downloadSize))
 	}
-	return fmt.Sprintf("%s / %s", humanize.Bytes(uint64(downloadSize)), humanize.Bytes(uint64(r.totalSize)))
+	return fmt.Sprintf("%s / %s", humanize.Bytes(uint64(downloadSize)), humanize.Bytes(uint64(total)))
 }
