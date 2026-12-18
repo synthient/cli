@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/synthient/cli/internal/conf"
 	"github.com/synthient/synthient-go"
@@ -19,12 +22,48 @@ type Credentials struct {
 	Source string
 }
 
+// httpClient returns the process-wide HTTP client shared by every Synthient
+// client, so concurrent requests (parallel MCP tool calls, batch lookups)
+// reuse pooled TCP+TLS connections instead of churning them. It sets no
+// Client.Timeout so long streams and downloads are never cut off; slow servers
+// are bounded by ResponseHeaderTimeout and request contexts instead.
+var httpClient = sync.OnceValue(func() *http.Client {
+	var transport *http.Transport
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = t.Clone()
+	} else {
+		transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	transport.ResponseHeaderTimeout = time.Minute
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.ForceAttemptHTTP2 = true
+	transport.ReadBufferSize = 64 << 10
+	transport.WriteBufferSize = 64 << 10
+	return &http.Client{Transport: transport}
+})
+
+// SynthientClient reads the API key and returns a client for it.
 func SynthientClient(config conf.Config) (*synthient.Client, error) {
 	credentials, err := ReadCredentials()
 	if err != nil {
 		return nil, err
 	}
-	return synthient.NewClient(credentials.Key, config.ClientOptions()...)
+	return SynthientClientWithCredentials(config, credentials)
+}
+
+// SynthientClientWithCredentials returns a client for already-read
+// credentials, avoiding a second env/.env/keychain lookup.
+func SynthientClientWithCredentials(config conf.Config, credentials Credentials) (*synthient.Client, error) {
+	return SynthientClientWithKey(config, credentials.Key)
+}
+
+// SynthientClientWithKey returns a client for key using the shared, tuned
+// HTTP transport.
+func SynthientClientWithKey(config conf.Config, key string) (*synthient.Client, error) {
+	opts := append([]synthient.Option{synthient.WithHTTPClient(httpClient())}, config.ClientOptions()...)
+	return synthient.NewClient(key, opts...)
 }
 
 func ReadCredentials() (Credentials, error) {

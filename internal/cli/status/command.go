@@ -53,16 +53,27 @@ var Command = &cobra.Command{
 			baseAPI = config.BaseApiURL.String()
 		}
 
+		// Read credentials once: this touches env, .env and the OS keychain.
+		creds, credsErr := auth.ReadCredentials()
+		authSource := creds.Source
+		if credsErr != nil || creds.Key == "" {
+			authSource = "missing" // matches auth.ReadCredentialsStatus
+		}
+
 		result := Result{
 			ConfigPath:   config.Path,
 			Profile:      config.Profile,
-			AuthSource:   auth.ReadCredentialsStatus().Source,
+			AuthSource:   authSource,
 			BaseAPI:      baseAPI,
 			BaseGRPC:     config.GRPCEndpoint(grpcschema.DefaultEndpoint),
 			AccountError: "",
 		}
 
-		client, err := auth.SynthientClient(config)
+		var client *synthient.Client
+		err = credsErr
+		if err == nil {
+			client, err = auth.SynthientClientWithCredentials(config, creds)
+		}
 		if err == nil {
 			account, accountErr := client.Account(context.Background())
 			if accountErr == nil {
@@ -118,6 +129,10 @@ var Command = &cobra.Command{
 				app.Fatal(err, "failed to write csv row")
 			}
 			writer.Flush()
+			err = writer.Error()
+			if err != nil {
+				app.Fatal(err, "failed to write csv output")
+			}
 		}
 	},
 }

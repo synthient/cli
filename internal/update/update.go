@@ -1,7 +1,8 @@
 // Package update implements a non-blocking notifier that lets the user know
 // when a newer release of the CLI is available on GitHub. The latest version is
 // fetched at most once per day and cached alongside the config so normal
-// commands never pay a network cost.
+// commands never pay a network cost, and the process never waits on GitHub
+// before exiting.
 package update
 
 import (
@@ -13,9 +14,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/x/term"
+	"github.com/spf13/cobra"
 	"github.com/synthient/cli/internal/conf"
 	"github.com/synthient/cli/internal/options"
 	"github.com/synthient/cli/internal/output"
@@ -26,7 +29,27 @@ const (
 	checkInterval = 24 * time.Hour
 	cacheFileName = "update_check.json"
 	fetchTimeout  = 3 * time.Second
-	noticeWait    = 400 * time.Millisecond
+)
+
+// skipCommands are commands (matched against the invoked command and its
+// ancestors) that never trigger an update check: long-running or
+// machine-facing commands, shell completion, and help.
+var skipCommands = map[string]bool{
+	"mcp":                           true,
+	"stream":                        true,
+	"completion":                    true,
+	"help":                          true,
+	cobra.ShellCompRequestCmd:       true,
+	cobra.ShellCompNoDescRequestCmd: true,
+}
+
+// Hooks overridden in tests.
+var (
+	fetchLatestFn    = fetchLatest
+	readFile         = os.ReadFile
+	isDevBuild       = func() bool { return strings.Contains(os.Args[0], "go-build") }
+	stderrIsTerminal = func() bool { return term.IsTerminal(os.Stderr.Fd()) }
+	noticeOut        = func() *os.File { return os.Stderr }
 )
 
 type cache struct {
@@ -34,67 +57,129 @@ type cache struct {
 	LatestVersion string    `json:"latest_version"`
 }
 
-// StartBackgroundCheck refreshes the cached latest version in the background if
-// it is stale. It returns a channel that is closed once the check completes so
-// the caller can briefly wait for an up-to-date result before exiting.
-func StartBackgroundCheck() <-chan struct{} {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if !enabled() {
-			return
-		}
-		c, err := readCache()
-		if err == nil && time.Since(c.CheckedAt) < checkInterval {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
-		defer cancel()
-		latest, err := fetchLatest(ctx)
-		if err != nil {
-			return // network issues should never disrupt the command
-		}
-		_ = writeCache(cache{CheckedAt: time.Now(), LatestVersion: latest})
-	}()
-	return done
+// check holds the state of one update check for the current process.
+type check struct {
+	// cached is the latest version known from the cache file, fresh or stale.
+	cached string
+	// fetched receives the latest version once a background fetch succeeds.
+	// It is nil when the cache was fresh and no fetch was started.
+	fetched chan string
+	// done is closed when the background fetch goroutine exits.
+	done chan struct{}
 }
 
-// Notify prints an upgrade notice to stderr if the cached latest version is
-// newer than current. It waits briefly for the background check to finish so a
-// freshly fetched version can surface on the same run.
-func Notify(current string, done <-chan struct{}) {
-	if !enabled() {
+var (
+	mu      sync.Mutex
+	current *check
+)
+
+// StartIfEnabled begins an update check for cmd. It must run after flag
+// parsing (from a PersistentPreRun) so --quiet and --config are honored. It
+// reads the cache once and only reaches the network when the cache is missing
+// or stale; it never blocks.
+func StartIfEnabled(cmd *cobra.Command) {
+	if !enabled() || skipped(cmd) {
 		return
 	}
+	start(cachePath())
+}
+
+// Notify prints an upgrade notice to stderr if a newer version than current is
+// known. It never waits: a background fetch that finished while the command ran
+// is used, otherwise the cached version (if any) is.
+func Notify(current string) {
+	c := active()
+	if c == nil {
+		return
+	}
+
+	latest := c.cached
 	select {
-	case <-done:
-	case <-time.After(noticeWait):
+	case v := <-c.fetched: // nil channel when no fetch was started: never ready
+		latest = v
+	default:
 	}
-
-	c, err := readCache()
-	if err != nil {
+	if latest == "" || compare(latest, current) <= 0 {
 		return
 	}
-	if compare(c.LatestVersion, current) <= 0 {
-		return
+	printNotice(noticeOut(), current, latest)
+}
+
+func start(path string) *check {
+	c := &check{done: make(chan struct{})}
+	cached, err := readCache(path)
+	if err == nil {
+		c.cached = cached.LatestVersion
+	}
+	if err == nil && time.Since(cached.CheckedAt) < checkInterval {
+		close(c.done)
+		setActive(c)
+		return c
 	}
 
-	styles := output.NewStyles(os.Stderr)
-	output.WriteLine(os.Stderr, "")
-	output.WriteLine(os.Stderr, fmt.Sprintf(
+	c.fetched = make(chan string, 1)
+	fetch := fetchLatestFn
+	go func() {
+		defer close(c.done)
+		ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+		defer cancel()
+		latest, err := fetch(ctx)
+		if err != nil || latest == "" {
+			return // network issues should never disrupt the command
+		}
+		_ = writeCache(path, cache{CheckedAt: time.Now(), LatestVersion: latest})
+		c.fetched <- latest
+	}()
+	setActive(c)
+	return c
+}
+
+func setActive(c *check) {
+	mu.Lock()
+	current = c
+	mu.Unlock()
+}
+
+func active() *check {
+	mu.Lock()
+	defer mu.Unlock()
+	return current
+}
+
+func printNotice(out *os.File, current, latest string) {
+	styles := output.NewStyles(out)
+	output.WriteLine(out, "")
+	output.WriteLine(out, fmt.Sprintf(
 		"%s  %s %s %s %s",
 		styles.Warning.Render("▲"),
 		styles.Value.Render("Update available"),
 		styles.Muted.Render(current),
 		styles.Muted.Render("→"),
-		styles.Accent.Render(c.LatestVersion),
+		styles.Accent.Render(latest),
 	))
 	hint := "Download the latest release from https://github.com/synthient/cli/releases/latest"
 	exe, err := os.Executable()
 	if err == nil && strings.HasPrefix(exe, "/opt/homebrew/") {
 		hint = "Run `brew upgrade synthient` to update."
 	}
-	output.WriteLine(os.Stderr, fmt.Sprintf("   %s", styles.Muted.Render(hint)))
+	output.WriteLine(out, fmt.Sprintf("   %s", styles.Muted.Render(hint)))
+}
+
+// skipped reports whether cmd (or one of its ancestors) opts out of the check,
+// or whether only the version is being printed.
+func skipped(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	if f := cmd.Flags().Lookup("version"); f != nil && f.Changed {
+		return true
+	}
+	for c := cmd; c != nil; c = c.Parent() {
+		if skipCommands[c.Name()] {
+			return true
+		}
+	}
+	return false
 }
 
 // enabled reports whether the notifier should run. It stays out of the way of
@@ -106,10 +191,10 @@ func enabled() bool {
 	if os.Getenv("SYNTHIENT_NO_UPDATE_CHECK") != "" {
 		return false
 	}
-	if strings.Contains(os.Args[0], "go-build") {
-		return false // running via `go run`
+	if isDevBuild() {
+		return false // running via `go run` or `go test`
 	}
-	return term.IsTerminal(os.Stderr.Fd())
+	return stderrIsTerminal()
 }
 
 func fetchLatest(ctx context.Context) (string, error) {
@@ -144,8 +229,8 @@ func cachePath() string {
 	return filepath.Join(filepath.Dir(conf.Path()), cacheFileName)
 }
 
-func readCache() (cache, error) {
-	bin, err := os.ReadFile(cachePath())
+func readCache(path string) (cache, error) {
+	bin, err := readFile(path)
 	if err != nil {
 		return cache{}, fmt.Errorf("reading cache: %w", err)
 	}
@@ -157,19 +242,42 @@ func readCache() (cache, error) {
 	return c, nil
 }
 
-func writeCache(c cache) error {
+// writeCache writes the cache atomically (temp file + rename) so concurrent
+// CLI invocations never observe or leave behind a partially written file.
+func writeCache(path string, c cache) error {
 	bin, err := json.Marshal(c)
 	if err != nil {
 		return fmt.Errorf("marshaling cache: %w", err)
 	}
-	path := cachePath()
-	err = os.MkdirAll(filepath.Dir(path), 0o755)
+	dir := filepath.Dir(path)
+	err = os.MkdirAll(dir, 0o755)
 	if err != nil {
 		return fmt.Errorf("creating cache dir: %w", err)
 	}
-	err = os.WriteFile(path, bin, 0o644)
+	tmp, err := os.CreateTemp(dir, cacheFileName+".*.tmp")
 	if err != nil {
-		return fmt.Errorf("writing cache: %w", err)
+		return fmt.Errorf("creating temp cache: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }() // no-op after a successful rename
+
+	_, err = tmp.Write(bin)
+	if err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("writing temp cache: %w", err)
+	}
+	err = tmp.Chmod(0o644)
+	if err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("setting cache permissions: %w", err)
+	}
+	err = tmp.Close()
+	if err != nil {
+		return fmt.Errorf("closing temp cache: %w", err)
+	}
+	err = os.Rename(tmpName, path)
+	if err != nil {
+		return fmt.Errorf("replacing cache: %w", err)
 	}
 	return nil
 }
