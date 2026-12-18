@@ -47,7 +47,8 @@ func main() {
 		cli.Root.AddCommand(command)
 	}
 
-	updateCheck := update.StartBackgroundCheck()
+	// The update check starts in cli.Root's PersistentPreRun, after flags are
+	// parsed; Notify never waits on the network.
 	_ = cli.Root.Execute()
-	update.Notify(cli.Root.Version, updateCheck)
+	update.Notify(cli.Root.Version)
 }
