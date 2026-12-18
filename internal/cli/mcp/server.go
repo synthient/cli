@@ -1,15 +1,17 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"iter"
+	"io"
 	"net/netip"
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -40,10 +42,39 @@ func run(ctx context.Context, config conf.Config, client *synthient.Client) erro
 	registerListFeedStreams(server)
 	registerListFeedSnapshots(server, client)
 	registerFeedSnapshotMeta(server, client)
-	registerSampleStream(server, client)
-	registerGRPCSchema(server, config)
+	// grpc_schema and sample_stream need the raw API key. Read it once per
+	// server process rather than on every call, which can mean an OS
+	// keychain round trip.
+	credentials := &credentialCache{read: auth.ReadCredentials}
+	registerSampleStream(server, config, credentials)
+	registerGRPCSchema(server, config, credentials)
 
 	return server.Run(ctx, &mcp.StdioTransport{})
+}
+
+// credentialCache reads credentials on first use and keeps them once a read
+// succeeds. A failed read is retried on the next call.
+type credentialCache struct {
+	read func() (auth.Credentials, error)
+
+	mu          sync.Mutex
+	credentials auth.Credentials
+	loaded      bool
+}
+
+func (c *credentialCache) get() (auth.Credentials, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.loaded {
+		return c.credentials, nil
+	}
+	credentials, err := c.read()
+	if err != nil {
+		return auth.Credentials{}, err
+	}
+	c.credentials = credentials
+	c.loaded = true
+	return credentials, nil
 }
 
 // --- IP lookup ---
@@ -219,15 +250,32 @@ type sampleStreamInput struct {
 }
 
 type sampleStreamOutput struct {
-	Stream string           `json:"stream"`
-	Count  int              `json:"count"`
-	Events []map[string]any `json:"events"`
+	Stream string            `json:"stream"`
+	Count  int               `json:"count"`
+	Events []json.RawMessage `json:"events"`
 }
 
-func registerSampleStream(server *mcp.Server, client *synthient.Client) {
+// json.RawMessage is a []byte, which jsonschema infers as an array of
+// integers. Each event is a JSON object.
+func sampleStreamSchema() (*jsonschema.Schema, error) {
+	return jsonschema.For[sampleStreamOutput](&jsonschema.ForOptions{
+		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+			reflect.TypeFor[json.RawMessage](): {Type: "object"},
+		},
+	})
+}
+
+func registerSampleStream(server *mcp.Server, config conf.Config, credentials *credentialCache) {
+	schema, err := sampleStreamSchema()
+	if err != nil {
+		panic(fmt.Sprintf("building sample_stream output schema: %v", err))
+	}
+	baseURL := feed.ResolveBaseURL(config.BaseApiURL)
+
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "sample_stream",
-		Description: "Sample recent events from a real-time Synthient feed. Connects to the stream, collects up to `count` events (or until `timeout_seconds` elapses), then returns them.",
+		Name:         "sample_stream",
+		Description:  "Sample recent events from a real-time Synthient feed. Connects to the stream, collects up to `count` events (or until `timeout_seconds` elapses), then returns them.",
+		OutputSchema: schema,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in sampleStreamInput) (*mcp.CallToolResult, sampleStreamOutput, error) {
 		stream, ok := feed.Find(in.Stream)
 		if !ok {
@@ -250,10 +298,19 @@ func registerSampleStream(server *mcp.Server, client *synthient.Client) {
 			timeout = maxSampleTimeout
 		}
 
+		creds, err := credentials.get()
+		if err != nil {
+			return nil, sampleStreamOutput{}, err
+		}
+		client, err := feed.NewRawClient(baseURL, creds.Key)
+		if err != nil {
+			return nil, sampleStreamOutput{}, err
+		}
+
 		sampleCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 		defer cancel()
 
-		events, err := collectEvents(stream.Feed(client).Events(sampleCtx), count)
+		events, err := sampleEvents(sampleCtx, client, stream, count)
 		if err != nil {
 			return nil, sampleStreamOutput{}, err
 		}
@@ -261,23 +318,38 @@ func registerSampleStream(server *mcp.Server, client *synthient.Client) {
 	})
 }
 
-// collectEvents drains up to count events from a stream iterator into generic
-// JSON objects. A timeout or cancellation returns the events gathered so far.
-func collectEvents(seq iter.Seq2[json.RawMessage, error], count int) ([]map[string]any, error) {
-	events := []map[string]any{}
-	for event, err := range seq {
+// sampleEvents opens stream and collects up to count events. A timeout or
+// cancellation returns the events gathered so far.
+func sampleEvents(ctx context.Context, client *feed.RawClient, stream feed.Stream, count int) ([]json.RawMessage, error) {
+	body, err := client.Open(ctx, stream)
+	if err != nil {
+		if ctx.Err() != nil {
+			return []json.RawMessage{}, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = body.Close() }()
+	return collectEvents(ctx, body, count)
+}
+
+var errNotObject = errors.New("parsing stream event: not a JSON object")
+
+// collectEvents reads up to count raw NDJSON events from body without
+// decoding them. A timeout or cancellation returns the events gathered so far.
+func collectEvents(ctx context.Context, body io.Reader, count int) ([]json.RawMessage, error) {
+	events := make([]json.RawMessage, 0, count)
+	for line, err := range feed.RawEvents(ctx, body) {
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil {
 				return events, nil
 			}
 			return events, err
 		}
-		obj := map[string]any{}
-		unmarshalErr := json.Unmarshal(event, &obj)
-		if unmarshalErr != nil {
-			return events, unmarshalErr
+		if line[0] != '{' || !json.Valid(line) {
+			return events, errNotObject
 		}
-		events = append(events, obj)
+		// The line aliases the reader's buffer, which the next read reuses.
+		events = append(events, bytes.Clone(line))
 		if len(events) >= count {
 			break
 		}
@@ -317,12 +389,12 @@ type grpcSchemaOutput struct {
 	Descriptor string        `json:"descriptor_json"`
 }
 
-func registerGRPCSchema(server *mcp.Server, config conf.Config) {
+func registerGRPCSchema(server *mcp.Server, config conf.Config, credentials *credentialCache) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "grpc_schema",
 		Description: "Fetch Synthient's protobuf schema over gRPC reflection. Returns a summary of files, services, and methods plus the full descriptor set as protojson.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in grpcSchemaInput) (*mcp.CallToolResult, grpcSchemaOutput, error) {
-		credentials, err := auth.ReadCredentials()
+		creds, err := credentials.get()
 		if err != nil {
 			return nil, grpcSchemaOutput{}, err
 		}
@@ -335,7 +407,7 @@ func registerGRPCSchema(server *mcp.Server, config conf.Config) {
 		schemaCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 
-		result, err := grpcschema.Fetch(schemaCtx, credentials.Key, grpcschema.Options{
+		result, err := grpcschema.Fetch(schemaCtx, creds.Key, grpcschema.Options{
 			Endpoint:  endpoint,
 			Plaintext: in.Plaintext,
 			Symbols:   in.Symbols,
