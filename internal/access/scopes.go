@@ -2,7 +2,9 @@ package access
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 
 	"github.com/synthient/cli/internal/feed"
@@ -86,4 +88,26 @@ func Require(client *synthient.Client, required synthient.Scope) error {
 		return MissingScopeError{Scope: required}
 	}
 	return nil
+}
+
+// DiagnoseError turns a 403 from the API into a MissingScopeError when the
+// account lacks the required scope. It only asks the API for the account's
+// scopes after a 403, so successful requests make no extra round trip. Any
+// other error, or a 403 for an account that has the scope, is returned as is.
+func DiagnoseError(ctx context.Context, client *synthient.Client, err error, required synthient.Scope) error {
+	if err == nil || required == "" || client == nil {
+		return err
+	}
+	apiErr, ok := errors.AsType[*synthient.APIError](err)
+	if !ok || apiErr.StatusCode != http.StatusForbidden {
+		return err
+	}
+	account, accountErr := client.Account(ctx)
+	if accountErr != nil {
+		return err
+	}
+	if !slices.Contains(account.Scopes, required) {
+		return MissingScopeError{Scope: required}
+	}
+	return err
 }
