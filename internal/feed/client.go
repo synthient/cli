@@ -9,6 +9,9 @@ import (
 	"github.com/synthient/synthient-go"
 )
 
+// Feed is a typed Synthient feed. Events decodes every event into the SDK's
+// typed struct and re-encodes it; callers that only pass events through
+// should read the stream with OpenRawStream and RawEvents instead.
 type Feed interface {
 	ListExports(ctx context.Context, params ...synthient.ListExportsParams) (*synthient.ExportPage, error)
 	ExportMeta(ctx context.Context, id string) (*synthient.ExportMeta, error)
@@ -24,6 +27,8 @@ func wrap[T any](feed *synthient.Feed[T]) Feed {
 	return sdkFeed[T]{feed}
 }
 
+// Events re-encodes each typed event as JSON. Fields the SDK type does not
+// declare are dropped, and keys follow the struct's field order.
 func (f sdkFeed[T]) Events(ctx context.Context) iter.Seq2[json.RawMessage, error] {
 	return func(yield func(json.RawMessage, error) bool) {
 		for event, err := range f.Stream(ctx) {
